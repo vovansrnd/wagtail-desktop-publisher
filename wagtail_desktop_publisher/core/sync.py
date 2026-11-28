@@ -21,7 +21,7 @@ import markdown as md_lib
 import requests
 
 from .config import theme_for_host
-from .html_scan import iter_img_src_candidates, is_local_src
+from .html_scan import _SCHEME_RE, html_tag_spans, iter_img_src_candidates, unescape_src
 
 _LOCAL_SKIP = ("http://", "https://", "/media/", "/static/")
 
@@ -270,8 +270,17 @@ def iter_image_destinations(text):
     excluded = _excluded_code_spans(text)
     defs = _parse_definitions(text, excluded)
 
+    # Issue #11, дефект 1: span'ы ВСЕХ HTML start tags — отдельный набор
+    # для исключения markdown-токенов внутри значений атрибутов тегов
+    # (не входит в excluded, потому что html-кандидаты src/srcset должны
+    # свободно проходить внутри своих тегов)
+    html_spans = html_tag_spans(text)
+
     def excluded_at(start, end):
         return any(s <= start and end <= e for s, e in excluded)
+
+    def in_html_tag(start, end):
+        return any(s <= start and end <= e for s, e in html_spans)
 
     tokens = []
 
@@ -283,8 +292,15 @@ def iter_image_destinations(text):
         full_start, full_end, dest_start, dest_end, alt, dest = parsed
         if excluded_at(full_start, full_end):
             continue
+        # markdown-токен внутри HTML start tag (в значении атрибута) —
+        # не является настоящим изображением
+        if in_html_tag(full_start, full_end):
+            continue
         # protocol-relative "//host/x.png" — remote, не локальный путь
         if dest.startswith("//"):
+            continue
+        # явная схема (ftp:, mailto:, …) — не относительный filesystem path
+        if _SCHEME_RE.match(dest):
             continue
         tokens.append((full_start, full_end, dest_start, dest_end, dest,
                        "inline", alt))
@@ -311,16 +327,18 @@ def iter_image_destinations(text):
         tokens.append((m.start(), m.end(), m.start(), m.end(), dest,
                        "ref", m.group("alt")))
 
-    # Дефект 4 (Issue #8) + Issue #10: raw HTML img/source — единый
-    # разборный слой html_scan (HTML5 attribute grammar, комментарии/
-    # raw-text исключены, unquoted values, srcset-кандидаты). Локальный
-    # src обязан пройти preflight и получить server URL (замена значения
-    # src внутри тега); remote/protocol-relative/data: — pass-through.
-    for value_start, value_end, dest, _tag, _attr, is_remote in iter_img_src_candidates(text):
+    # Дефект 4 (Issue #8) + Issue #10/#11: raw HTML img/source — единый
+    # разборный слой html_scan (последовательная токенизация, комментарии/
+    # raw-text/template исключены, HTML5 attribute grammar, srcset по
+    # HTML-алгоритму). Локальный src обязан пройти preflight и получить
+    # server URL (замена значения src внутри тега, decoded для
+    # filesystem); remote/data:/protocol-relative — pass-through.
+    for value_start, value_end, value_raw, _tag, _attr, is_remote in iter_img_src_candidates(text):
         if excluded_at(value_start, value_end):
             continue
         if is_remote:
             continue  # remote/data:/protocol-relative/продолжение data — pass-through
+        dest = unescape_src(value_raw)
         tokens.append((value_start, value_end, value_start, value_end, dest,
                        "html", None))
 
@@ -697,15 +715,17 @@ class SyncEngine:
     # ---------- картинки ----------
 
     def _rendered_local_srcs(self, body):
-        """Arbiter (Issue #8/#10): image-источники в HTML, созданном тем же
-        Python-Markdown и теми же extensions, что и payload rendering —
-        через ТОТ ЖЕ разборный слой html_scan, что и scanner. Локальные
-        (не remote/media/static/data:) src обязаны быть покрыты токенами."""
+        """Arbiter (Issue #8/#10/#11): image-источники в HTML, созданном тем
+        же Python-Markdown и теми же extensions, что и payload rendering —
+        через ТОТ ЖЕ разборный слой html_scan, что и scanner; значения
+        декодируются html.unescape (decoded путь рендерит браузер).
+        Локальные (не remote/media/static/data:) src обязаны быть покрыты
+        токенами."""
         html = md_lib.markdown(body, extensions=["extra", "sane_lists"])
         rendered = []
-        for _vs, _ve, src, _tag, _attr, is_remote in iter_img_src_candidates(html):
-            if not is_remote and is_local_src(src):
-                rendered.append(src)
+        for _vs, _ve, value_raw, _tag, _attr, is_remote in iter_img_src_candidates(html):
+            if not is_remote:
+                rendered.append(unescape_src(value_raw))
         return rendered
 
     def _preflight_local_images(self, article: Article, rendered_local):
