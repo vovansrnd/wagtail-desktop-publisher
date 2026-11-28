@@ -21,6 +21,7 @@ import markdown as md_lib
 import requests
 
 from .config import theme_for_host
+from .html_scan import iter_img_src_candidates, is_local_src
 
 _LOCAL_SKIP = ("http://", "https://", "/media/", "/static/")
 
@@ -38,13 +39,7 @@ _REF_IMAGE_RE = re.compile(r"!\[(?P<alt>[^\]]*)\]\[(?P<label>[^\]]*)\]")
 # shortcut НЕ перехватывает начало inline-изображения: lookahead и на "(",
 # и на "[" (Issue #8, дефект 1)
 _SHORTCUT_IMAGE_RE = re.compile(r"!\[(?P<alt>[^\]]+)\](?!\[)(?!\()")
-_HTML_IMG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
-# HTML5 attribute value: quoted double/single или unquoted (без пробелов,
-# кавычек, =, <, >, бэктика) — Issue #9, дефект 2
-_HTML_SRC_RE = re.compile(
-    r"""\bsrc\s*=\s*(?:"(?P<dq>[^"]*)"|'(?P<sq>[^']*)'|(?P<uq>[^\s>"'=]*))""",
-    re.IGNORECASE,
-)
+
 # ASCII punctuation, экранируемая backslash'ом (CommonMark)
 _PUNCT_ESC_RE = re.compile(r"\\([!-/:-@\[-`{-~])")
 
@@ -171,17 +166,58 @@ def _fence_and_indent_spans(text):
     return fence_spans, indent_spans
 
 
+def _escaped_backtick_positions(text):
+    """Позиции backticks, экранированных нечётным количеством
+    предшествующих backslashes (CommonMark: escaped backtick — обычная
+    пунктуация, не delimiter)."""
+    escaped = set()
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "\\":
+            j = i
+            while j < n and text[j] == "\\":
+                j += 1
+            run = j - i
+            if j < n and text[j] == "`" and run % 2 == 1:
+                escaped.add(j)  # backtick экранирован нечётным числом слэшей
+            i = j + 1
+        else:
+            i += 1
+    return escaped
+
+
 def _code_span_spans(text, excluded):
     """CommonMark delimiter-run algorithm: span открывается run'ом N
     backticks и закрывается ближайшим следующим run'ом той же длины;
     более короткие runs внутри — содержимое. Runs внутри исключённых
-    диапазонов (fence/indented code) не участвуют."""
+    диапазонов (fence/indented code) не участвуют. Экранированные
+    backticks (нечётное число предшествующих backslashes) — не delimiter:
+    они разрывают runs и не парятся (Issue #10, дефект 4)."""
+    escaped = _escaped_backtick_positions(text)
     runs = []
     for m in re.finditer(r"`+", text):
         s, e = m.span()
         if any(s < e2 and e > s2 for s2, e2 in excluded):
             continue
-        runs.append((s, e, e - s))
+        # экранированные backticks разрывают run: собираем только
+        # неэкранированные позиции
+        positions = [pos for pos in range(s, e) if pos not in escaped]
+        if not positions:
+            continue
+        # разбить на под-runs по границам экранированных backticks
+        sub_runs = []
+        run_start = positions[0]
+        prev = positions[0] - 1
+        for pos in positions[1:]:
+            if pos != prev + 1:
+                sub_runs.append((run_start, prev + 1, prev + 1 - run_start))
+                run_start = pos
+            prev = pos
+        sub_runs.append((run_start, positions[-1] + 1,
+                         positions[-1] + 1 - run_start))
+        for sr in sub_runs:
+            runs.append(sr)
     spans = []
     i = 0
     while i < len(runs) - 1:
@@ -275,23 +311,17 @@ def iter_image_destinations(text):
         tokens.append((m.start(), m.end(), m.start(), m.end(), dest,
                        "ref", m.group("alt")))
 
-    # Дефект 4 (Issue #8): raw HTML <img src="..."> — renderer сохраняет
-    # такой тег как настоящий HTML image; локальный src обязан пройти
-    # preflight и получить server URL (замена значения src внутри тега).
-    for m in _HTML_IMG_RE.finditer(text):
-        if excluded_at(*m.span()):
+    # Дефект 4 (Issue #8) + Issue #10: raw HTML img/source — единый
+    # разборный слой html_scan (HTML5 attribute grammar, комментарии/
+    # raw-text исключены, unquoted values, srcset-кандидаты). Локальный
+    # src обязан пройти preflight и получить server URL (замена значения
+    # src внутри тега); remote/protocol-relative/data: — pass-through.
+    for value_start, value_end, dest, _tag, _attr, is_remote in iter_img_src_candidates(text):
+        if excluded_at(value_start, value_end):
             continue
-        sm = _HTML_SRC_RE.search(m.group(0))
-        if not sm:
-            continue
-        group = "dq" if sm.group("dq") is not None else "sq" if sm.group("sq") is not None else "uq"
-        dest = sm.group(group)
-        # remote/media/static/protocol-relative — pass-through
-        if dest.lower().startswith(_LOCAL_SKIP) or dest.startswith("//"):
-            continue
-        src_value_start = m.start() + sm.start(group)
-        src_value_end = src_value_start + len(dest)
-        tokens.append((m.start(), m.end(), src_value_start, src_value_end, dest,
+        if is_remote:
+            continue  # remote/data:/protocol-relative/продолжение data — pass-through
+        tokens.append((value_start, value_end, value_start, value_end, dest,
                        "html", None))
 
     # строгий порядок по позиции; пересекающиеся/дублирующие матчи
@@ -667,20 +697,16 @@ class SyncEngine:
     # ---------- картинки ----------
 
     def _rendered_local_srcs(self, body):
-        """Arbiter (Issue #8): фактические img src в HTML, созданном тем же
-        Python-Markdown и теми же extensions, что и payload rendering.
-        Scanner обязан согласовываться с этим множеством."""
+        """Arbiter (Issue #8/#10): image-источники в HTML, созданном тем же
+        Python-Markdown и теми же extensions, что и payload rendering —
+        через ТОТ ЖЕ разборный слой html_scan, что и scanner. Локальные
+        (не remote/media/static/data:) src обязаны быть покрыты токенами."""
         html = md_lib.markdown(body, extensions=["extra", "sane_lists"])
-        srcs = []
-        for tag in _HTML_IMG_RE.finditer(html):
-            sm = _HTML_SRC_RE.search(tag.group(0))
-            if sm:
-                src = (sm.group("dq") if sm.group("dq") is not None
-                       else sm.group("sq") if sm.group("sq") is not None
-                       else sm.group("uq"))
-                if src:
-                    srcs.append(src)
-        return srcs
+        rendered = []
+        for _vs, _ve, src, _tag, _attr, is_remote in iter_img_src_candidates(html):
+            if not is_remote and is_local_src(src):
+                rendered.append(src)
+        return rendered
 
     def _preflight_local_images(self, article: Article, rendered_local):
         """M5, fail closed ДО любых API writes: каждая реальная локальная
@@ -797,12 +823,7 @@ class SyncEngine:
         # Arbiter (Issue #8): множество локальных src, реально рендерящихся
         # тем же Python-Markdown, определяет, что именно проверяется и
         # загружается.
-        rendered_srcs = self._rendered_local_srcs(article.body)
-        rendered_local = {
-            src for src in rendered_srcs
-            if not src.lower().startswith(_LOCAL_SKIP)
-            and not src.startswith("//")  # protocol-relative — remote
-        }
+        rendered_local = set(self._rendered_local_srcs(article.body))
         uncovered = sorted(rendered_local - {rel for rel, _abs in article.local_images()})
         if uncovered:
             raise SyncError(
