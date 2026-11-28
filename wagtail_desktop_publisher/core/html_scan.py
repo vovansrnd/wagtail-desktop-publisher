@@ -37,62 +37,113 @@ def is_local_src(src):
 def non_tag_spans(text):
     """Спаны, внутри которых HTML-теги не являются настоящими: комментарии
     `<!-- … -->`, содержимое raw-text элементов (script/style/textarea/
-    title) и inert содержимое template (с учётом вложенности)."""
+    title) и inert содержимое template (с учётом вложенности).
+
+    Issue #12: opening tag потребляется ЦЕЛИКОМ через _parse_start_tag
+    (quoted attr values уважаются) до начала поиска закрывающего тега;
+    template close ищется контекстным сканером _scan_template_close(),
+    который учитывает комментарии, quoted attrs, raw-text и nested
+    template — текстовые совпадения в комментариях/атрибутах не
+    закрывают контекст."""
     spans = []
-    lower = text.lower()
     i = 0
     n = len(text)
     while i < n:
-        if lower.startswith("<!--", i):
-            end = lower.find("-->", i + 4)
+        if text.startswith("<!--", i):
+            end = text.find("-->", i + 4)
             end = n if end == -1 else end + 3
             spans.append((i, end))
             i = end
             continue
-        if lower.startswith("</", i):
-            m = re.match(r"</([a-zA-Z][^>\s]*)\s*>?", text[i:], re.I)
+        if text.startswith("</", i):
+            m = re.match(r"</[a-zA-Z][^>\s]*\s*>?", text[i:], re.I)
             if m:
                 i += m.end()
                 continue
             i += 1
             continue
-        if lower.startswith("<", i):
-            m = _TAG_NAME_RE.match(text, i)
-            if m:
-                name = m.group(1).lower()
-                if name in _RAW_TEXT_ELEMENTS:
-                    close = re.search(r"</" + name + r"\s*>", text[m.end():], re.I)
-                    end = (m.end() + close.end()) if close else n
-                    spans.append((i, end))
-                    i = end
-                    continue
-                if name == "template":
-                    # inert содержимое template с учётом вложенности:
-                    # открывающий <template> увеличивает глубину,
-                    # </template> уменьшает; выход при нулевой глубине
-                    depth = 1
-                    j = m.end()
-                    while depth and j < n:
-                        m2 = re.search(r"<template\b|</template\s*>", text[j:], re.I)
-                        if not m2:
-                            j = n
-                            break
-                        if m2.group(0).lower().startswith("</"):
-                            depth -= 1
-                        else:
-                            depth += 1
-                        j += m2.end()
-                    spans.append((i, j))
-                    i = j
-                    continue
-                # обычный start tag — пропустить целиком (потребляет
-                # значения атрибутов: внутри них тегов нет)
-                parsed = _parse_start_tag(text, i)
-                if parsed:
-                    i = parsed["end"]
-                    continue
-        i += 1
+        if text[i] != "<":
+            i += 1
+            continue
+        parsed = _parse_start_tag(text, i)
+        if parsed is None:
+            i += 1
+            continue
+        name = parsed["name"]
+        tag_end = parsed["end"]
+        self_closing = text[tag_end - 2:tag_end] == "/>"
+        if name in _RAW_TEXT_ELEMENTS and not self_closing:
+            # raw-text (Issue #12): opening tag потреблен ЦЕЛИКОМ через
+            # _parse_start_tag (quoted attrs уважены — '</script>' внутри
+            # data-note не завершает тег); закрывающий тег ищется только
+            # ПОСЛЕ полного opening tag
+            close = re.search(r"</" + name + r"\s*>", text[tag_end:], re.I)
+            end = (tag_end + close.end()) if close else n
+            spans.append((i, end))
+            i = end
+            continue
+        if name == "template" and not self_closing:
+            inner_end = _scan_template_close(text, tag_end)
+            spans.append((i, inner_end))
+            i = inner_end
+            continue
+        # ordinary start tag — потреблен целиком (quoted attrs уважены)
+        i = tag_end
+        continue
     return spans
+
+
+def _scan_template_close(text, pos):
+    """Контекстный сканер для поиска закрывающего </template> из pos
+    (после полного opening tag). Учитывает: комментарии, quoted attribute
+    values (opening tag потребляется целиком до входа в содержимое),
+    raw-text элементы (script/style пропускают содержимое), вложенные
+    template. '</template>' в комментарии или в quoted атрибуте не
+    закрывает inert-контекст. Возвращает позицию после закрывающего
+    </template> (или n при незакрытом шаблоне)."""
+    depth = 1
+    i = pos
+    n = len(text)
+    while i < n and depth > 0:
+        if text.startswith("<!--", i):
+            end = text.find("-->", i + 4)
+            i = n if end == -1 else end + 3
+            continue
+        if text.startswith("</", i):
+            m = re.match(r"</([a-zA-Z][^>\s]*)\s*>?", text[i:], re.I)
+            if m:
+                tag = m.group(1).lower()
+                if tag == "template":
+                    depth -= 1
+                    if depth == 0:
+                        return i + m.end()
+                i += m.end()
+                continue
+            i += 1
+            continue
+        if text[i] != "<":
+            i += 1
+            continue
+        parsed = _parse_start_tag(text, i)
+        if parsed is None:
+            i += 1
+            continue
+        name = parsed["name"]
+        tag_end = parsed["end"]
+        self_closing = text[tag_end - 2:tag_end] == "/>"
+        if name == "template" and not self_closing:
+            depth += 1
+            i = tag_end
+            continue
+        if name in _RAW_TEXT_ELEMENTS and not self_closing:
+            # raw-text внутри template: пропустить содержимое до
+            # закрывающего (только ВАЛИДНЫЙ закрывающий тег)
+            close = re.search(r"</" + name + r"\s*>", text[tag_end:], re.I)
+            i = (tag_end + close.end()) if close else n
+            continue
+        # ordinary tag — потреблен целиком (quoted attrs уважены)
+        i = tag_end
+    return n
 
 
 def _parse_start_tag(text, i):
@@ -201,7 +252,7 @@ def parse_srcset(value):
                 i += 1
         url = value[start:i]
         if url:
-            is_remote = is_data or not is_local_src(url)
+            is_remote = is_data
             candidates.append((url, start, i, is_remote))
         else:
             break
@@ -221,16 +272,20 @@ def unescape_src(value):
 
 def iter_img_src_candidates(text):
     """Compat-слой поверх iter_img_tag_attrs: yield
-    (value_start, value_end, value_raw, tag_name, attr_name, is_remote)
-    для src/srcset атрибутов img/source. value_raw — исходная
-    закодированная форма (decoded делает вызывающий через unescape_src).
+    (value_start, value_end, value_decoded, tag_name, attr_name, is_remote)
+    для src/srcset атрибутов img/source. value_decoded — HTML entity
+    decoded форма ( Issue #12: scheme classification выполняется на
+    decoded URL, raw offsets сохранены для позиционной замены).
     is_remote: data:/явная схема/protocol-relative/media/static."""
     for attr_name, value_raw, v_start, v_end, tag_name in iter_img_tag_attrs(text):
         if attr_name == "src":
-            yield v_start, v_end, value_raw, tag_name, attr_name, not is_local_src(value_raw)
+            decoded = unescape(value_raw)
+            yield v_start, v_end, decoded, tag_name, attr_name, not is_local_src(decoded)
         else:  # srcset
-            for url, c_start, c_end, is_remote in parse_srcset(value_raw):
-                yield v_start + c_start, v_start + c_end, url, tag_name, attr_name, is_remote
+            for url, c_start, c_end, is_data in parse_srcset(value_raw):
+                decoded_url = unescape(url)
+                is_remote = is_data or not is_local_src(decoded_url)
+                yield v_start + c_start, v_start + c_end, decoded_url, tag_name, attr_name, is_remote
 
 
 def html_tag_spans(text):

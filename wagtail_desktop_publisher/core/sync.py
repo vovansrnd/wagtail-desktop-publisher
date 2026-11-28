@@ -21,7 +21,7 @@ import markdown as md_lib
 import requests
 
 from .config import theme_for_host
-from .html_scan import _SCHEME_RE, html_tag_spans, iter_img_src_candidates, unescape_src
+from .html_scan import _SCHEME_RE, non_tag_spans, html_tag_spans, iter_img_src_candidates
 
 _LOCAL_SKIP = ("http://", "https://", "/media/", "/static/")
 
@@ -267,7 +267,7 @@ def iter_image_destinations(text):
     ![alt](server_url); "html" — raw HTML <img>, inner_* выделяет значение
     src (замена сохраняет все прочие атрибуты). Ссылка с неизвестным label
     пропускается (CommonMark рендерит её как текст)."""
-    excluded = _excluded_code_spans(text)
+    excluded = _excluded_code_spans(text) + non_tag_spans(text)
     defs = _parse_definitions(text, excluded)
 
     # Issue #11, дефект 1: span'ы ВСЕХ HTML start tags — отдельный набор
@@ -338,8 +338,9 @@ def iter_image_destinations(text):
             continue
         if is_remote:
             continue  # remote/data:/protocol-relative/продолжение data — pass-through
-        dest = unescape_src(value_raw)
-        tokens.append((value_start, value_end, value_start, value_end, dest,
+        # iter_img_src_candidates возвращает DECODED value (html.unescape
+        # применён внутри) — используем как есть, без повторного decode
+        tokens.append((value_start, value_end, value_start, value_end, value_raw,
                        "html", None))
 
     # строгий порядок по позиции; пересекающиеся/дублирующие матчи
@@ -725,7 +726,7 @@ class SyncEngine:
         rendered = []
         for _vs, _ve, value_raw, _tag, _attr, is_remote in iter_img_src_candidates(html):
             if not is_remote:
-                rendered.append(unescape_src(value_raw))
+                rendered.append(value_raw)  # уже decoded от html_scan
         return rendered
 
     def _preflight_local_images(self, article: Article, rendered_local):
