@@ -30,18 +30,27 @@ _LOCAL_SKIP = ("http://", "https://", "/media/", "/static/")
 # однозначно (исправление M4: прежний regex захватывал title в путь).
 IMAGE_TOKEN_RE = re.compile(
     r"!\[(?P<alt>[^\]]*)\]\(\s*"
-    r"(?:<(?P<angle>[^>]*)>|(?P<plain>[^)\s]+))"
+    # plain destination: balanced parentheses как в Python-Markdown
+    # (LinkInlineProcessor.getLink ведёт счётчик вложенности) —
+    # имена файлов вида photo(1).png допустимы
+    r"(?:<(?P<angle>[^>]*)>|(?P<plain>(?:[^()\s]|\([^()\s]*\))+))"
     r"(?:\s+\"(?P<title>[^\"]*)\")?\s*\)"
 )
 _FENCE_RE = re.compile(r"(`{3,}|~{3,})(.*)$")
-_INLINE_CODE_RE = re.compile(r"`+[^`]*`+")
+# CommonMark: code span закрывается run'ом ТОЙ ЖЕ длины, что и открывающий;
+# re.S — code span может пересекать строки
+_INLINE_CODE_RE = re.compile(r"(?P<q>`+)[^`]*?(?P=q)", re.S)
 _REF_DEF_RE = re.compile(
     r"^\s{0,3}\[(?P<label>[^\]]+)\]:\s*"
     r"(?:<(?P<angle>[^>]*)>|(?P<plain>\S+))"
     r'(?:\s+\"(?P<title>[^\"]*)\")?\s*$'
 )
 _REF_IMAGE_RE = re.compile(r"!\[(?P<alt>[^\]]*)\]\[(?P<label>[^\]]*)\]")
-_SHORTCUT_IMAGE_RE = re.compile(r"!\[(?P<alt>[^\]]+)\](?!\[)")
+_HTML_IMG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+_HTML_SRC_RE = re.compile(
+    r"""\bsrc\s*=\s*(?:"(?P<dq>[^"]*)"|'(?P<sq>[^']*)')""", re.IGNORECASE
+)
+_SHORTCUT_IMAGE_RE = re.compile(r"!\[(?P<alt>[^\]]+)\](?!\[)(?!\()")
 
 
 def _excluded_code_spans(text):
@@ -129,9 +138,10 @@ def iter_image_destinations(text):
     def excluded_at(start, end):
         return any(s <= start and end <= e for s, e in excluded)
 
-    # Единый набор токенов (Issue #6): inline, full/collapsed и shortcut
-    # собираются вместе и сортируются по исходной позиции — потребитель
-    # replace_image_destinations() предполагает монотонно возрастающие span'ы.
+    # Единый набор токенов (Issue #6): inline, full/collapsed, shortcut и
+    # raw HTML <img> собираются вместе и сортируются по исходной позиции —
+    # потребитель replace_image_destinations() предполагает монотонно
+    # возрастающие span'ы.
     tokens = []
     for m in IMAGE_TOKEN_RE.finditer(text):
         if excluded_at(*m.span()):
@@ -167,9 +177,27 @@ def iter_image_destinations(text):
         tokens.append((m.start(), m.end(), m.start(), m.end(), dest,
                        "ref", m.group("alt")))
 
+    # Дефект 4: raw HTML <img src="..."> — renderer сохраняет такой тег
+    # как настоящий HTML image; локальный src обязан пройти preflight и
+    # получить server URL (замена значения src внутри тега).
+    for m in _HTML_IMG_RE.finditer(text):
+        if excluded_at(*m.span()):
+            continue
+        sm = _HTML_SRC_RE.search(m.group(0))
+        if not sm:
+            continue
+        dest = sm.group("dq") if sm.group("dq") is not None else sm.group("sq")
+        if dest.lower().startswith(_LOCAL_SKIP):
+            continue  # remote/media/static — pass-through
+        src_value_start = m.start() + sm.start("dq" if sm.group("dq") is not None else "sq")
+        src_value_end = src_value_start + len(dest)
+        tokens.append((m.start(), m.end(), src_value_start, src_value_end, dest,
+                       "html", None))
+
     # строгий порядок по позиции; пересекающиеся/дублирующие матчи
-    # отбрасываются (токен с более ранним началом имеет приоритет)
-    tokens.sort(key=lambda tk: (tk[0], tk[1]))
+    # отбрасываются (при равном начале приоритет у более длинного токена —
+    # например inline-изображение вместо его shortcut-префикса)
+    tokens.sort(key=lambda tk: (tk[0], -tk[1]))
     accepted = []
     last_end = -1
     for tk in tokens:
@@ -529,15 +557,32 @@ class SyncEngine:
 
     # ---------- картинки ----------
 
-    def _preflight_local_images(self, article: Article):
+    def _rendered_local_srcs(self, body):
+        """Arbiter (Issue #8): фактические img src в HTML, созданном тем же
+        Python-Markdown и теми же extensions, что и payload rendering.
+        Scanner обязан согласовываться с этим множеством."""
+        html = md_lib.markdown(body, extensions=["extra", "sane_lists"])
+        srcs = []
+        for tag in _HTML_IMG_RE.finditer(html):
+            sm = _HTML_SRC_RE.search(tag.group(0))
+            if sm:
+                src = sm.group("dq") if sm.group("dq") is not None else sm.group("sq")
+                srcs.append(src)
+        return srcs
+
+    def _preflight_local_images(self, article: Article, rendered_local):
         """M5, fail closed ДО любых API writes: каждая реальная локальная
-        image-ссылка должна указывать на существующий файл внутри каталога
-        статьи. Remote HTTP(S)/media/static ссылки не проверяются — они
-        намеренно не управляются publisher'ом. Нарушение → SyncError с
-        путём и причиной; ни одна картинка не загружается, страница не
-        создаётся и не обновляется."""
+        image-ссылка, которая РЕНДЕРИТСЯ в итоговый HTML (arbiter), должна
+        указывать на существующий файл внутри каталога статьи. Remote
+        HTTP(S)/media/static ссылки не проверяются — они намеренно не
+        управляются publisher'ом. Нарушение → SyncError с путём и причиной;
+        ни одна картинка не загружается, страница не создаётся и не
+        обновляется."""
         base = os.path.realpath(article.base_dir)
         for rel, abs_path in article.local_images():
+            if rel not in rendered_local:
+                # не рендерится как изображение (код/escaped) — не токен
+                continue
             if abs_path is not None:
                 continue
             candidate = os.path.realpath(os.path.join(article.base_dir, rel))
@@ -560,11 +605,13 @@ class SyncEngine:
                 f"синхронизация прервана: {rel}"
             )
 
-    def _resolve_images(self, article: Article, year, slug, log):
+    def _resolve_images(self, article: Article, year, slug, log, rendered_local):
         """Загружает/переиспользует картинки, возвращает:
         content с серверными URL (только для payload) и карту изображений.
         Замена позиционная (по токенам): одинаковые базовые имена в разных
-        каталогах не пересекаются, код-блоки не затрагиваются (M4/L7)."""
+        каталогах не пересекаются, код-блоки не затрагиваются (M4/L7).
+        Загружаются только изображения, реально рендерящиеся в итоговый
+        HTML (arbiter-согласование, Issue #8)."""
         images_map = article.post.get("images") or {}
         new_map = {}
         uploaded = reused = 0
@@ -577,6 +624,10 @@ class SyncEngine:
                 reused += 1
                 continue
             seen_rels.add(rel)
+
+            if rel not in rendered_local:
+                # не рендерится как изображение (код/escaped) — не токен
+                continue
 
             entry = images_map.get(rel)
             file_hash = _file_sha256(abs_path) if abs_path else None
@@ -631,7 +682,22 @@ class SyncEngine:
         # M5 (follow-up): префлайт ДО fast-path по content_hash — иначе статья,
         # синхронизированная прежней версией с content_hash при отсутствующем
         # файле, навсегда получала бы skipped без проверки (обход fail-closed).
-        self._preflight_local_images(article)
+        # Arbiter (Issue #8): множество локальных src, реально рендерящихся
+        # тем же Python-Markdown, определяет, что именно проверяется и
+        # загружается.
+        rendered_srcs = self._rendered_local_srcs(article.body)
+        rendered_local = {
+            src for src in rendered_srcs
+            if not src.lower().startswith(_LOCAL_SKIP)
+        }
+        uncovered = sorted(rendered_local - {rel for rel, _abs in article.local_images()})
+        if uncovered:
+            raise SyncError(
+                "локальные изображения в итоговом HTML не распознаны сканером "
+                "— синхронизация прервана (fail closed): "
+                + ", ".join(uncovered[:5])
+            )
+        self._preflight_local_images(article, rendered_local)
 
         # Store the effective metadata in frontmatter too. Otherwise GUI-selected
         # tags/categories/main image can be sent once and then disappear from the
@@ -660,7 +726,7 @@ class SyncEngine:
             return SyncResult(status="skipped", id=wagtail_id, mode="без изменений")
 
         payload_content, images_map, img_stats = self._resolve_images(
-            article, year, slug, log
+            article, year, slug, log, rendered_local
         )
 
         # ProseEditorField хранит HTML: конвертируем Markdown → HTML сами.
