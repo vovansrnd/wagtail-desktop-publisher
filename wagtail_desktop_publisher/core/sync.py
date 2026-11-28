@@ -28,46 +28,116 @@ _LOCAL_SKIP = ("http://", "https://", "/media/", "/static/")
 # ![alt](dest "title") и angle-bracket destination ![alt](<path with spaces>).
 # plain-destination не содержит пробелов — поэтому quoted title отделяется
 # однозначно (исправление M4: прежний regex захватывал title в путь).
-IMAGE_TOKEN_RE = re.compile(
-    r"!\[(?P<alt>[^\]]*)\]\(\s*"
-    # plain destination: balanced parentheses как в Python-Markdown
-    # (LinkInlineProcessor.getLink ведёт счётчик вложенности) —
-    # имена файлов вида photo(1).png допустимы
-    r"(?:<(?P<angle>[^>]*)>|(?P<plain>(?:[^()\s]|\([^()\s]*\))+))"
-    r"(?:\s+\"(?P<title>[^\"]*)\")?\s*\)"
-)
-_FENCE_RE = re.compile(r"(`{3,}|~{3,})(.*)$")
-# CommonMark: code span закрывается run'ом ТОЙ ЖЕ длины, что и открывающий;
-# re.S — code span может пересекать строки
-_INLINE_CODE_RE = re.compile(r"(?P<q>`+)[^`]*?(?P=q)", re.S)
+_FENCE_OPEN_RE = re.compile(r"(`{3,}|~{3,})(.*)$")
 _REF_DEF_RE = re.compile(
     r"^\s{0,3}\[(?P<label>[^\]]+)\]:\s*"
     r"(?:<(?P<angle>[^>]*)>|(?P<plain>\S+))"
     r'(?:\s+\"(?P<title>[^\"]*)\")?\s*$'
 )
 _REF_IMAGE_RE = re.compile(r"!\[(?P<alt>[^\]]*)\]\[(?P<label>[^\]]*)\]")
-_HTML_IMG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
-_HTML_SRC_RE = re.compile(
-    r"""\bsrc\s*=\s*(?:"(?P<dq>[^"]*)"|'(?P<sq>[^']*)')""", re.IGNORECASE
-)
+# shortcut НЕ перехватывает начало inline-изображения: lookahead и на "(",
+# и на "[" (Issue #8, дефект 1)
 _SHORTCUT_IMAGE_RE = re.compile(r"!\[(?P<alt>[^\]]+)\](?!\[)(?!\()")
+_HTML_IMG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+# HTML5 attribute value: quoted double/single или unquoted (без пробелов,
+# кавычек, =, <, >, бэктика) — Issue #9, дефект 2
+_HTML_SRC_RE = re.compile(
+    r"""\bsrc\s*=\s*(?:"(?P<dq>[^"]*)"|'(?P<sq>[^']*)'|(?P<uq>[^\s>"'=]*))""",
+    re.IGNORECASE,
+)
+# ASCII punctuation, экранируемая backslash'ом (CommonMark)
+_PUNCT_ESC_RE = re.compile(r"\\([!-/:-@\[-`{-~])")
 
 
-def _excluded_code_spans(text):
-    """Диапазоны исходного текста, внутри которых image-токены игнорируются:
-    ограждённые код-блоки и inline code span'ы. Закрытие фенса — по
-    CommonMark: тот же символ, длина не меньше открывающей, после маркера
-    только пробелы/табуляция; строка с текстом после маркера фенс НЕ
-    закрывает (остаётся содержимым код-блока)."""
-    spans = []
+def _unescape_dest(dest_raw):
+    """Раскрывает backslash-escapes: renderer видит декодированный URL
+    (Python-Markdown превращает escape в символ), filesystem resolution
+    обязан использовать тот же декодированный путь."""
+    return _PUNCT_ESC_RE.sub(r"\1", dest_raw)
+
+
+def _scan_inline_image(text, bang):
+    """Ручной сканер inline-изображения в text[bang:] ('![…').
+
+    Возвращает (full_start, full_end, dest_start, dest_end, alt, dest)
+    или None. dest — декодированный (escapes раскрыты) путь; скобки
+    поддерживаются на произвольной глубине счётчиком (как
+    LinkInlineProcessor.getLink в Python-Markdown); опциональный quoted
+    title; angle-bracket destination <...>."""
+    n = len(text)
+    if bang + 1 >= n or text[bang + 1] != "[":
+        return None
+    close = text.find("]", bang + 2)
+    if close == -1:
+        return None
+    alt = text[bang + 2:close]
+    j = close + 1
+    if j >= n or text[j] != "(":
+        return None
+    j += 1
+    while j < n and text[j] in " \t":
+        j += 1
+    if j < n and text[j] == "<":
+        gt = text.find(">", j + 1)
+        if gt == -1:
+            return None
+        dest_start, dest_end = j + 1, gt
+        dest = _unescape_dest(text[dest_start:dest_end])
+        k = gt + 1
+        while k < n and text[k] in " \t":
+            k += 1
+        if k < n and text[k] == '"':
+            q = text.find('"', k + 1)
+            if q == -1:
+                return None
+            k = q + 1
+        while k < n and text[k] in " \t":
+            k += 1
+        if k >= n or text[k] != ")":
+            return None
+        return bang, k + 1, dest_start, dest_end, alt, dest
+    depth = 0
+    k = j
+    dest_end = None
+    full_end = None
+    while k < n:
+        ch = text[k]
+        if ch == "\\" and k + 1 < n:
+            k += 2  # escaped-символ — часть destination, без смены глубины
+            continue
+        if ch.isspace():
+            m = re.match(r'[ \t]+"([^"]*)"[ \t]*\)', text[k:])
+            if m:
+                dest_end = k
+                full_end = k + m.end()
+                break
+            break
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth == 0:
+                dest_end = k
+                full_end = k + 1
+                break
+            depth -= 1
+        k += 1
+    if dest_end is None:
+        return None
+    dest = _unescape_dest(text[j:dest_end])
+    return bang, full_end, j, dest_end, alt, dest
+
+
+def _fence_and_indent_spans(text):
+    """Line-based CommonMark: (fence_spans, indent_line_spans).
+    Фенс — отступ ≤3 пробела; закрывающий маркер — тот же символ, длина
+    ≥ открывающей, после него только пробелы/табуляция. Indented code —
+    отступ ≥4 только после пустой строки/начала документа или внутри уже
+    открытого блока (не может прерывать абзац)."""
+    fence_spans = []
+    indent_spans = []
     offset = 0
     fence_char = None
     fence_len = 0
-    # CommonMark: indented code block не может прерывать абзац — он
-    # открывается только после пустой строки (или в начале документа) и
-    # продолжается последующими indented/пустыми строками. Четырёхпробельная
-    # строка внутри абзаца — его продолжение, renderer обрабатывает image
-    # как inline: такие строки НЕ исключаются (Issue #7, п.2).
     previous_blank_or_start = True
     previous_was_indented_code = False
     for line in text.splitlines(keepends=True):
@@ -75,37 +145,64 @@ def _excluded_code_spans(text):
         stripped = line.lstrip(" ")
         blank = stripped.strip() == ""
         if fence_char is not None:
-            spans.append((offset, offset + len(line)))
+            fence_spans.append((offset, offset + len(line)))
             if indent <= 3:
                 m = re.match(r"(`{3,}|~{3,})[ \t]*$", stripped)
                 if m and m.group(1)[0] == fence_char and len(m.group(1)) >= fence_len:
                     fence_char = None
         elif indent >= 4:
             if blank:
-                pass  # пустая строка не содержит токенов
+                pass
             elif previous_blank_or_start or previous_was_indented_code:
-                # indented code block (открытие или продолжение)
-                spans.append((offset, offset + len(line)))
+                indent_spans.append((offset, offset + len(line)))
                 previous_was_indented_code = True
             else:
-                # продолжение абзаца: image-токены строки НЕ исключаются
-                for cm in _INLINE_CODE_RE.finditer(line):
-                    spans.append((offset + cm.start(), offset + cm.end()))
+                previous_was_indented_code = False
         else:
             previous_was_indented_code = False
-            m = _FENCE_RE.match(stripped)
+            m = _FENCE_OPEN_RE.match(stripped)
             if m:
                 marker, info = m.group(1), m.group(2) or ""
-                # бэктик-фенс с ` в инфостроке не открывается (CommonMark)
                 if not (marker[0] == "`" and "`" in info):
                     fence_char, fence_len = marker[0], len(marker)
-                    spans.append((offset, offset + len(line)))
-            else:
-                for cm in _INLINE_CODE_RE.finditer(line):
-                    spans.append((offset + cm.start(), offset + cm.end()))
+                    fence_spans.append((offset, offset + len(line)))
         previous_blank_or_start = blank
         offset += len(line)
+    return fence_spans, indent_spans
+
+
+def _code_span_spans(text, excluded):
+    """CommonMark delimiter-run algorithm: span открывается run'ом N
+    backticks и закрывается ближайшим следующим run'ом той же длины;
+    более короткие runs внутри — содержимое. Runs внутри исключённых
+    диапазонов (fence/indented code) не участвуют."""
+    runs = []
+    for m in re.finditer(r"`+", text):
+        s, e = m.span()
+        if any(s < e2 and e > s2 for s2, e2 in excluded):
+            continue
+        runs.append((s, e, e - s))
+    spans = []
+    i = 0
+    while i < len(runs) - 1:
+        length = runs[i][2]
+        j = i + 1
+        while j < len(runs) and runs[j][2] != length:
+            j += 1
+        if j < len(runs):
+            spans.append((runs[i][0], runs[j][1]))
+            i = j + 1
+        else:
+            i += 1
     return spans
+
+
+def _excluded_code_spans(text):
+    """Диапазоны исходного текста, внутри которых image-токены
+    игнорируются: фенсы, indented code (строки) и code spans."""
+    fence_spans, indent_spans = _fence_and_indent_spans(text)
+    code_spans = _code_span_spans(text, fence_spans + indent_spans)
+    return fence_spans + indent_spans + code_spans
 
 
 def _parse_definitions(text, excluded):
@@ -126,34 +223,35 @@ def _parse_definitions(text, excluded):
 
 def iter_image_destinations(text):
     """Yield (full_start, full_end, inner_start, inner_end, dest, mode, alt)
-    для реальных image-ссылок вне кода. mode: "inline" — inner_* выделяет
-    destination внутри скобок (замена по нему сохраняет alt/title);
-    "ref" — reference-style image (full/collapsed/shortcut), разрешённая
-    по определениям `[label]: dest`; заменяется весь токен на
-    ![alt](server_url). Ссылка с неизвестным label пропускается
-    (CommonMark рендерит её как текст)."""
+    для реальных image-ссылок вне кода, строго в порядке исходных позиций.
+
+    mode: "inline" — inner_* выделяет destination внутри скобок (замена по
+    нему сохраняет alt/title); "ref" — reference-style (full/collapsed/
+    shortcut), разрешённая по определениям, заменяется весь токен на
+    ![alt](server_url); "html" — raw HTML <img>, inner_* выделяет значение
+    src (замена сохраняет все прочие атрибуты). Ссылка с неизвестным label
+    пропускается (CommonMark рендерит её как текст)."""
     excluded = _excluded_code_spans(text)
     defs = _parse_definitions(text, excluded)
 
     def excluded_at(start, end):
         return any(s <= start and end <= e for s, e in excluded)
 
-    # Единый набор токенов (Issue #6): inline, full/collapsed, shortcut и
-    # raw HTML <img> собираются вместе и сортируются по исходной позиции —
-    # потребитель replace_image_destinations() предполагает монотонно
-    # возрастающие span'ы.
     tokens = []
-    for m in IMAGE_TOKEN_RE.finditer(text):
-        if excluded_at(*m.span()):
+
+    # inline — ручной сканер со счётчиком глубины скобок и escapes
+    for bang in (m.start() for m in re.finditer(r"!", text)):
+        parsed = _scan_inline_image(text, bang)
+        if not parsed:
             continue
-        if m.group("angle") is not None:
-            inner_start, inner_end = m.span("angle")
-            dest = m.group("angle")
-        else:
-            inner_start, inner_end = m.span("plain")
-            dest = m.group("plain")
-        tokens.append((m.start(), m.end(), inner_start, inner_end, dest,
-                       "inline", m.group("alt")))
+        full_start, full_end, dest_start, dest_end, alt, dest = parsed
+        if excluded_at(full_start, full_end):
+            continue
+        # protocol-relative "//host/x.png" — remote, не локальный путь
+        if dest.startswith("//"):
+            continue
+        tokens.append((full_start, full_end, dest_start, dest_end, dest,
+                       "inline", alt))
 
     for m in _REF_IMAGE_RE.finditer(text):
         if excluded_at(*m.span()):
@@ -177,19 +275,21 @@ def iter_image_destinations(text):
         tokens.append((m.start(), m.end(), m.start(), m.end(), dest,
                        "ref", m.group("alt")))
 
-    # Дефект 4: raw HTML <img src="..."> — renderer сохраняет такой тег
-    # как настоящий HTML image; локальный src обязан пройти preflight и
-    # получить server URL (замена значения src внутри тега).
+    # Дефект 4 (Issue #8): raw HTML <img src="..."> — renderer сохраняет
+    # такой тег как настоящий HTML image; локальный src обязан пройти
+    # preflight и получить server URL (замена значения src внутри тега).
     for m in _HTML_IMG_RE.finditer(text):
         if excluded_at(*m.span()):
             continue
         sm = _HTML_SRC_RE.search(m.group(0))
         if not sm:
             continue
-        dest = sm.group("dq") if sm.group("dq") is not None else sm.group("sq")
-        if dest.lower().startswith(_LOCAL_SKIP):
-            continue  # remote/media/static — pass-through
-        src_value_start = m.start() + sm.start("dq" if sm.group("dq") is not None else "sq")
+        group = "dq" if sm.group("dq") is not None else "sq" if sm.group("sq") is not None else "uq"
+        dest = sm.group(group)
+        # remote/media/static/protocol-relative — pass-through
+        if dest.lower().startswith(_LOCAL_SKIP) or dest.startswith("//"):
+            continue
+        src_value_start = m.start() + sm.start(group)
         src_value_end = src_value_start + len(dest)
         tokens.append((m.start(), m.end(), src_value_start, src_value_end, dest,
                        "html", None))
@@ -208,11 +308,16 @@ def iter_image_destinations(text):
     yield from accepted
 
 
+
+
+
 def replace_image_destinations(text, url_for):
-    """Возвращает текст с подставленными server-URL: inline — замена по
-    inner-span (alt/title сохраняются); reference-style — весь токен
-    превращается в ![alt](server_url). Позиционная замена: одинаковые
-    basename в разных каталогах не пересекаются, код-блоки не затрагиваются."""
+    """Возвращает текст с подставленными server-URL (позиционно, по токенам):
+    inline — замена destination внутри скобок (alt/title сохраняются);
+    reference-style — весь токен превращается в ![alt](server_url);
+    html — замена ТОЛЬКО значения src внутри тега (все прочие атрибуты и
+    байты тега сохраняются). Позиционная замена: одинаковые basename не
+    пересекаются, код-блоки не затрагиваются, порядок по исходным позициям."""
     out = []
     last = 0
     for full_start, full_end, inner_start, inner_end, dest, mode, alt in iter_image_destinations(text):
@@ -222,6 +327,10 @@ def replace_image_destinations(text, url_for):
         if mode == "inline":
             out.append(text[last:inner_start])
             out.append(url)
+            last = inner_end
+        elif mode == "html":
+            out.append(text[last:inner_start])
+            out.append(url.replace('"', "%22"))
             last = inner_end
         else:
             out.append(text[last:full_start])
@@ -566,8 +675,11 @@ class SyncEngine:
         for tag in _HTML_IMG_RE.finditer(html):
             sm = _HTML_SRC_RE.search(tag.group(0))
             if sm:
-                src = sm.group("dq") if sm.group("dq") is not None else sm.group("sq")
-                srcs.append(src)
+                src = (sm.group("dq") if sm.group("dq") is not None
+                       else sm.group("sq") if sm.group("sq") is not None
+                       else sm.group("uq"))
+                if src:
+                    srcs.append(src)
         return srcs
 
     def _preflight_local_images(self, article: Article, rendered_local):
@@ -689,6 +801,7 @@ class SyncEngine:
         rendered_local = {
             src for src in rendered_srcs
             if not src.lower().startswith(_LOCAL_SKIP)
+            and not src.startswith("//")  # protocol-relative — remote
         }
         uncovered = sorted(rendered_local - {rel for rel, _abs in article.local_images()})
         if uncovered:
