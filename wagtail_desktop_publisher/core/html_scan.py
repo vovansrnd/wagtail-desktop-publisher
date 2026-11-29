@@ -24,29 +24,76 @@ def _unescape_dest(dest_raw):
     return _PUNCT_ESC_RE.sub(r"\1", dest_raw)
 
 
-_ENTITY_RE = re.compile(r"&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);")
+from html.entities import html5 as _HTML5_ENTITIES
+
+_CHARREF_FULL_RE = re.compile(r"&([a-zA-Z][a-zA-Z0-9]*);")
+_CHARREF_NAME_RE = re.compile(r"&([a-zA-Z][a-zA-Z0-9]*)")
+_CHARREF_NUM_RE = re.compile(r"&#(?:[0-9]+|[xX][0-9a-fA-F]+);?")
+
+
+def _match_charref(text, i):
+    """Character reference match в attribute-value state по HTML
+    tokenizer'у (Issue #14, дефект 1). Возвращает (ref, end) — строку
+    reference и позицию после неё, или None, если reference нет:
+    - '&#' + decimal/hex digits + опциональный ';' (numeric без ';'
+      допускается — missing-semicolon parse error не отменяет decode);
+    - '&' + name + ';' — полная форма (name+';' в таблице html5);
+    - '&' + legacy name без ';' — longest match по таблице html5.
+    """
+    n = len(text)
+    if i + 1 >= n:
+        return None
+    c = text[i + 1]
+    if c == "#":
+        m = _CHARREF_NUM_RE.match(text, i)
+        return (m.group(0), m.end()) if m else None
+    if c.isascii() and c.isalpha():
+        m = _CHARREF_FULL_RE.match(text, i)
+        if m and (m.group(1) + ";") in _HTML5_ENTITIES:
+            return m.group(0), m.end()
+        m = _CHARREF_NAME_RE.match(text, i)
+        name = m.group(1)
+        for L in range(len(name), 1, -1):
+            if name[:L] in _HTML5_ENTITIES:
+                return "&" + name[:L], i + 1 + L
+        return None
+    return None
 
 
 def _decode_entities_with_offsets(raw):
-    """Декодирует HTML character references в raw значении атрибута.
-    Возвращает (decoded, offsets) где decoded — декодированная строка,
-    offsets[j] = raw позиция decoded символа j; offsets[len(decoded)] =
-    raw позиция после последнего символа (для span end расчёта).
-    Issue #13, дефект 3: entity decode ДО srcset parsing."""
+    """Декодирует HTML character references в raw значении атрибута
+    (attribute-value state по HTML tokenizer'у). Возвращает (decoded,
+    offsets) где decoded — декодированная строка, offsets[j] = raw
+    позиция decoded символа j; offsets[len(decoded)] = raw позиция после
+    последнего символа (для span end расчёта).
+    Issue #13, дефект 3: entity decode ДО srcset parsing.
+    Issue #14, дефект 1: numeric без ';' и legacy named без ';'
+    декодируются (longest match по таблице); attribute ambiguity rule:
+    semicolonless reference, за которым следует '=' или ASCII alnum, НЕ
+    декодируется — consumed chars сбрасываются литералом."""
     decoded_chars = []
     offsets = []
     i = 0
     n = len(raw)
     while i < n:
         if raw[i] == "&":
-            m = _ENTITY_RE.match(raw, i)
+            m = _match_charref(raw, i)
             if m:
-                entity = m.group(0)
-                entity_decoded = unescape(entity)
-                for c in entity_decoded:
-                    decoded_chars.append(c)
+                ref, end = m
+                if (not ref.endswith(";") and end < n
+                        and (raw[end] == "="
+                             or (raw[end].isascii() and raw[end].isalnum()))):
+                    # attribute ambiguity rule — ref остаётся литералом
+                    for k in range(i, end):
+                        decoded_chars.append(raw[k])
+                        offsets.append(k)
+                    i = end
+                    continue
+                entity_decoded = unescape(ref)
+                for ch in entity_decoded:
+                    decoded_chars.append(ch)
                     offsets.append(i)
-                i = m.end()  # absolute position, not relative increment
+                i = end  # absolute position, not relative increment
                 continue
         decoded_chars.append(raw[i])
         offsets.append(i)
@@ -66,28 +113,120 @@ def is_local_src(src):
 
 
 def _skip_end_tag(text, i):
-    """Разбор полного end tag token в text[i:] ('</name attrs>'). HTML
-    tokenizer разбирает end tag с атрибутами (parse error, но токен
-    потребляется целиком); quoted значения внутри end tag не являются
-    отдельными токенами. Возвращает позицию после '>' или None."""
+    """Полный end tag token по HTML tokenizer'у (Issue #13, дефект 1:
+    атрибуты в end tag — parse error, но токен потребляется; Issue #14,
+    дефект 3: attribute states). Стейт-машина: before attribute name /
+    attribute name / after attribute name / self-closing / before
+    attribute value / value (double-quoted, single-quoted, unquoted) /
+    after quoted value. Кавычка открывает quoted value ТОЛЬКО в позиции
+    before-attribute-value (после '=' и опционального whitespace); внутри
+    UNQUOTED значения кавычка — часть значения (parse error), '>' не
+    поглощается. '/' + '>' завершают токен; '/' + прочее — reconsume в
+    before attribute name. EOF до '>' — незакрытый токен (None →
+    вызывающий fail-closed). Возвращает позицию после '>' или None."""
     n = len(text)
-    # '</' уже проверено вызывающим
+    # '</' уже проверено вызывающим; tag name state: до whitespace/'/'/'>'
     j = i + 2
-    m = re.match(r"[a-zA-Z][^>\s]*", text[j:])
+    m = re.match(r"[a-zA-Z][^\s/>]*", text[j:])
     if not m:
         return None
     j += m.end()
+    state = "before_attr_name"
     while j < n:
-        if text[j] == ">":
-            return j + 1
-        if text[j] in "\"'":
-            quote = text[j]
-            q_end = text.find(quote, j + 1)
-            if q_end == -1:
-                return None
-            j = q_end + 1
-            continue
-        j += 1
+        c = text[j]
+        if state == "before_attr_name":
+            if c in " \t\n\r\f":
+                j += 1
+            elif c == ">":
+                return j + 1
+            elif c == "/":
+                state = "self_closing"
+                j += 1
+            elif c == "=":
+                # parse error: имя атрибута '=' → before attribute value
+                state = "before_attr_value"
+                j += 1
+            else:
+                state = "attr_name"  # reconsume, не advance
+        elif state == "attr_name":
+            if c in " \t\n\r\f":
+                state = "after_attr_name"
+                j += 1
+            elif c == ">":
+                return j + 1
+            elif c == "/":
+                state = "self_closing"
+                j += 1
+            elif c == "=":
+                state = "before_attr_value"
+                j += 1
+            else:
+                j += 1
+        elif state == "after_attr_name":
+            if c in " \t\n\r\f":
+                j += 1
+            elif c == ">":
+                return j + 1
+            elif c == "/":
+                state = "self_closing"
+                j += 1
+            elif c == "=":
+                state = "before_attr_value"
+                j += 1
+            else:
+                state = "attr_name"  # reconsume, не advance
+        elif state == "self_closing":
+            if c == ">":
+                return j + 1
+            # parse error: reconsume в before attribute name
+            state = "before_attr_name"  # не advance
+        elif state == "before_attr_value":
+            if c in " \t\n\r\f":
+                j += 1
+            elif c == '"':
+                state = "value_dq"
+                j += 1
+            elif c == "'":
+                state = "value_sq"
+                j += 1
+            elif c == ">":
+                # parse error: emit токена (пустое значение)
+                return j + 1
+            else:
+                state = "value_uq"  # reconsume
+        elif state == "value_dq":
+            if c == '"':
+                state = "after_value_quoted"
+                j += 1
+            else:
+                j += 1
+        elif state == "value_sq":
+            if c == "'":
+                state = "after_value_quoted"
+                j += 1
+            else:
+                j += 1
+        elif state == "value_uq":
+            if c in " \t\n\r\f":
+                state = "before_attr_name"
+                j += 1
+            elif c == ">":
+                return j + 1
+            else:
+                # '"' "'" '<' '=' '`' — parse error, но часть значения
+                j += 1
+        else:  # after_value_quoted
+            if c in " \t\n\r\f":
+                state = "before_attr_name"
+                j += 1
+            elif c == ">":
+                return j + 1
+            elif c == "/":
+                state = "self_closing"
+                j += 1
+            else:
+                # parse error: reconsume в before attribute name
+                state = "before_attr_name"  # не advance
     return None
 
 
@@ -333,26 +472,32 @@ def iter_img_tag_attrs(text):
 
 
 _SRCSET_WS = " \t\n\r\f"  # ASCII whitespace по HTML-алгоритму
-_SRCSET_INT_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+# valid non-negative integer по HTML — одна или более ASCII digits
+# (leading zeros допустимы; числовое значение проверяется отдельно)
+_SRCSET_INT_RE = re.compile(r"^[0-9]+$")
+# valid floating-point number по HTML: optional '-', НЕ '+'; при точке —
+# цифры по обе стороны; optional exponent со своим +/- (Issue #14, дефект 2)
 _SRCSET_FLOAT_RE = re.compile(
-    r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+    r"^-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
 
 
 def _srcset_descriptors_valid(descriptors):
-    """Descriptor parser по HTML-алгоритму srcset: 'w' — valid
-    non-negative integer (0 — error; width/density уже заданы — error);
-    'x' — valid floating-point (< 0 — error; width/density/future-h уже
-    заданы — error); 'h' — parse error, но записывается как
-    future-compat-h (0 — error; density уже задана — error); всё прочее —
-    error. future-compat-h без width — error. Возвращает True, если
-    список descriptor'ов валиден (кандидат добавляется), иначе False
-    (кандидат отбрасывается, как в браузере)."""
+    """Descriptor parser по HTML-алгоритму srcset (Issue #14, дефект 2 —
+    numeric value проверяется отдельно от синтаксиса, дубликат 'h' —
+    error): 'w' — valid non-negative integer (значение 0 — error; width
+    или density уже заданы — error); 'x' — valid floating-point
+    (значение < 0 — error; width/density/future-h уже заданы — error);
+    'h' — parse error, но записывается как future-compat-h (значение 0 —
+    error; future-h ИЛИ density уже заданы — error); всё прочее — error.
+    Финальная проверка: future-compat-h без width — error. Возвращает
+    True, если список descriptor'ов валиден (кандидат добавляется), иначе
+    False (кандидат отбрасывается, как в браузере)."""
     width = density = future_h = False
     for d in descriptors:
         if d.endswith("w") and _SRCSET_INT_RE.match(d[:-1]):
             if width or density:
                 return False
-            if d[:-1] == "0":
+            if int(d[:-1]) == 0:
                 return False
             width = True
         elif d.endswith("x") and _SRCSET_FLOAT_RE.match(d[:-1]):
@@ -362,9 +507,9 @@ def _srcset_descriptors_valid(descriptors):
                 return False
             density = True
         elif d.endswith("h") and _SRCSET_INT_RE.match(d[:-1]):
-            if density:
+            if future_h or density:
                 return False
-            if d[:-1] == "0":
+            if int(d[:-1]) == 0:
                 return False
             future_h = True
         else:

@@ -68,12 +68,16 @@ class EndTagTokenConsumptionTests(TestCase):
     def test_end_tag_quoted_attr_md_token_not_scanned(self):
         """Markdown-токен (`![x](fake-endtag.png)`) внутри quoted attr
         значения end tag — не настоящий image-токен: не сканируется,
-        sync проходит. Body в raw-HTML блоке: python-markdown завершает
-        тег по первому `>` и остаток строки отбрасывает, поэтому в
-        отрендеренной форме fake-токен отсутствует — arbiter согласен."""
+        sync проходит. Body в raw-HTML блоке (python-markdown передаёт
+        строку verbatim). `>` внутри quoted value НЕ используется:
+        python-markdown завершает свой тег по первому `>` и отбрасывает
+        остаток строки — в отрендеренной форме закрывающая кавычка
+        теряется, и HTML-токенизатор законно поглощает последующий
+        <img> в атрибуты end tag (браузерное поведение) — arbiter тогда
+        не видит изображение и sync не загружает его."""
         article = self._md(
             '<div class="outer">\n'
-            '</div data-note="a > b with fake ![x](fake-endtag.png) text">\n'
+            '</div data-note="fake ![x](fake-endtag.png) text">\n'
             "</div>\n\n"
             "![real](images/real.png)"
         )
