@@ -24,6 +24,37 @@ def _unescape_dest(dest_raw):
     return _PUNCT_ESC_RE.sub(r"\1", dest_raw)
 
 
+_ENTITY_RE = re.compile(r"&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);")
+
+
+def _decode_entities_with_offsets(raw):
+    """Декодирует HTML character references в raw значении атрибута.
+    Возвращает (decoded, offsets) где decoded — декодированная строка,
+    offsets[j] = raw позиция decoded символа j; offsets[len(decoded)] =
+    raw позиция после последнего символа (для span end расчёта).
+    Issue #13, дефект 3: entity decode ДО srcset parsing."""
+    decoded_chars = []
+    offsets = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        if raw[i] == "&":
+            m = _ENTITY_RE.match(raw, i)
+            if m:
+                entity = m.group(0)
+                entity_decoded = unescape(entity)
+                for c in entity_decoded:
+                    decoded_chars.append(c)
+                    offsets.append(i)
+                i = m.end()  # absolute position, not relative increment
+                continue
+        decoded_chars.append(raw[i])
+        offsets.append(i)
+        i += 1
+    offsets.append(n)  # sentinel
+    return "".join(decoded_chars), offsets
+
+
 def is_local_src(src):
     """True, если src трактуется как локальный filesystem path. Явная
     схема (http/https/data/ftp/mailto/…), protocol-relative `//` и
@@ -34,10 +65,64 @@ def is_local_src(src):
     return not stripped.startswith(_REMOTE_PREFIXES)
 
 
+def _skip_end_tag(text, i):
+    """Разбор полного end tag token в text[i:] ('</name attrs>'). HTML
+    tokenizer разбирает end tag с атрибутами (parse error, но токен
+    потребляется целиком); quoted значения внутри end tag не являются
+    отдельными токенами. Возвращает позицию после '>' или None."""
+    n = len(text)
+    # '</' уже проверено вызывающим
+    j = i + 2
+    m = re.match(r"[a-zA-Z][^>\s]*", text[j:])
+    if not m:
+        return None
+    j += m.end()
+    while j < n:
+        if text[j] == ">":
+            return j + 1
+        if text[j] in "\"'":
+            quote = text[j]
+            q_end = text.find(quote, j + 1)
+            if q_end == -1:
+                return None
+            j = q_end + 1
+            continue
+        j += 1
+    return None
+
+
+def _find_raw_text_close(text, pos, name):
+    """Поиск закрывающего end tag token для raw-text элемента name из pos.
+    Issue #13, дефект 1: end tag может содержать атрибуты (parse error по
+    HTML5, но токен потребляется целиком) — '</script foo="bar">'
+    закрывает script так же, как '</script>'. Quoted значения уважаются
+    ('>' внутри кавычек не завершает токен). После имени тега ожидается
+    whitespace, '>' или '/' (</scripty> не закрывает script).
+    Возвращает позицию после '>' или None."""
+    n = len(text)
+    pat = "</" + name
+    lower = text.lower()
+    i = pos
+    while i <= n - len(pat):
+        j = lower.find(pat, i)
+        if j == -1:
+            return None
+        k = j + len(pat)
+        if k < n and (text[k].isspace() or text[k] in ">/"):
+            end = _skip_end_tag(text, j)
+            if end is not None:
+                return end
+        i = j + 1
+    return None
+
+
 def non_tag_spans(text):
     """Спаны, внутри которых HTML-теги не являются настоящими: комментарии
     `<!-- … -->`, содержимое raw-text элементов (script/style/textarea/
-    title) и inert содержимое template (с учётом вложенности).
+    title), inert содержимое template (с учётом вложенности) и end tag
+    token'ы целиком (Issue #13, дефект 1: атрибуты в end tag — parse
+    error, но токен потребляется; содержимое quoted attr значений внутри
+    end tag не является настоящим HTML/markdown).
 
     Issue #12: opening tag потребляется ЦЕЛИКОМ через _parse_start_tag
     (quoted attr values уважаются) до начала поиска закрывающего тега;
@@ -56,11 +141,17 @@ def non_tag_spans(text):
             i = end
             continue
         if text.startswith("</", i):
-            m = re.match(r"</[a-zA-Z][^>\s]*\s*>?", text[i:], re.I)
-            if m:
-                i += m.end()
-                continue
-            i += 1
+            # Issue #12/#13, дефект 1: end tag token потребляется ЦЕЛИКОМ —
+            # атрибуты в end tag (parse error, но токен потребляется,
+            # quoted значения уважаются). Токен входит в спаны:
+            # содержимое quoted attr значений end tag не является
+            # настоящим HTML/markdown.
+            end = _skip_end_tag(text, i)
+            if end is not None:
+                spans.append((i, end))
+                i = end
+            else:
+                i += 2
             continue
         if text[i] != "<":
             i += 1
@@ -71,18 +162,22 @@ def non_tag_spans(text):
             continue
         name = parsed["name"]
         tag_end = parsed["end"]
-        self_closing = text[tag_end - 2:tag_end] == "/>"
-        if name in _RAW_TEXT_ELEMENTS and not self_closing:
+        # Issue #13, дефект 2: trailing solidus на не-void HTML элементе
+        # игнорируется парсером — элемент остаётся открытым.
+        # self_closing check убран: <template/> и <script/> НЕ закрывают
+        if name in _RAW_TEXT_ELEMENTS:
             # raw-text (Issue #12): opening tag потреблен ЦЕЛИКОМ через
-            # _parse_start_tag (quoted attrs уважены — '</script>' внутри
-            # data-note не завершает тег); закрывающий тег ищется только
-            # ПОСЛЕ полного opening tag
-            close = re.search(r"</" + name + r"\s*>", text[tag_end:], re.I)
-            end = (tag_end + close.end()) if close else n
+            # _parse_start_tag (quoted attrs уважены); закрывающий тег
+            # ищется только ПОСЛЕ полного opening tag. Issue #13, дефект 1:
+            # end tag с атрибутами тоже закрывает raw-text (токен
+            # потребляется целиком)
+            end = _find_raw_text_close(text, tag_end, name)
+            if end is None:
+                end = n
             spans.append((i, end))
             i = end
             continue
-        if name == "template" and not self_closing:
+        if name == "template":
             inner_end = _scan_template_close(text, tag_end)
             spans.append((i, inner_end))
             i = inner_end
@@ -110,14 +205,17 @@ def _scan_template_close(text, pos):
             i = n if end == -1 else end + 3
             continue
         if text.startswith("</", i):
-            m = re.match(r"</([a-zA-Z][^>\s]*)\s*>?", text[i:], re.I)
-            if m:
-                tag = m.group(1).lower()
+            end = _skip_end_tag(text, i)
+            if end is not None:
+                # Issue #13, дефект 1: имя тега выделяется token-разбором
+                # (не до первого '>' — оно может быть внутри quoted attr)
+                nm = re.match(r"[a-zA-Z][^\s/>]*", text[i + 2:])
+                tag = nm.group(0).lower() if nm else ""
                 if tag == "template":
                     depth -= 1
                     if depth == 0:
-                        return i + m.end()
-                i += m.end()
+                        return end
+                i = end
                 continue
             i += 1
             continue
@@ -130,16 +228,17 @@ def _scan_template_close(text, pos):
             continue
         name = parsed["name"]
         tag_end = parsed["end"]
-        self_closing = text[tag_end - 2:tag_end] == "/>"
-        if name == "template" and not self_closing:
+        # Issue #13, дефект 2: trailing solidus игнорируется — элемент открыт
+        if name == "template":
             depth += 1
             i = tag_end
             continue
-        if name in _RAW_TEXT_ELEMENTS and not self_closing:
+        if name in _RAW_TEXT_ELEMENTS:
             # raw-text внутри template: пропустить содержимое до
-            # закрывающего (только ВАЛИДНЫЙ закрывающий тег)
-            close = re.search(r"</" + name + r"\s*>", text[tag_end:], re.I)
-            i = (tag_end + close.end()) if close else n
+            # закрывающего (только ВАЛИДНЫЙ закрывающий тег; end tag
+            # с атрибутами тоже закрывает — Issue #13, дефект 1)
+            close = _find_raw_text_close(text, tag_end, name)
+            i = n if close is None else close
             continue
         # ordinary tag — потреблен целиком (quoted attrs уважены)
         i = tag_end
@@ -211,7 +310,14 @@ def iter_img_tag_attrs(text):
             s, e = next((s, e) for s, e in skipped if s <= i < e)
             i = e
             continue
-        if lower[i] != "<" or lower.startswith("</", i) or lower.startswith("<!--", i):
+        if lower.startswith("</", i):
+            # Issue #13, дефект 1: end tag token потребляется ЦЕЛИКОМ —
+            # содержимое quoted attr значений внутри end tag не является
+            # настоящим HTML и не сканируется
+            end = _skip_end_tag(text, i)
+            i = end if end is not None else i + 1
+            continue
+        if lower[i] != "<" or lower.startswith("<!--", i):
             i += 1
             continue
         parsed = _parse_start_tag(text, i)
@@ -230,7 +336,8 @@ def parse_srcset(value):
     """srcset tokenizer по HTML-алгоритму: URL кандидата заканчивается на
     whitespace; для кандидатов, начинающихся с `data:`, запятые ВНУТРИ
     URL принадлежат URI (URL заканчивается на whitespace). Возвращает
-    [(url, start, end, is_remote)] — span'ы в ИСХОДНОМ значении атрибута;
+    [(url, start, end, is_remote)] — span'ы в переданном значении
+    (после Issue #13, дефект 3 — entity-decoded);
     is_remote: data: URI (включая multi-comma), явная схема,
     protocol-relative, /media/, /static/."""
     candidates = []
@@ -252,7 +359,10 @@ def parse_srcset(value):
                 i += 1
         url = value[start:i]
         if url:
-            is_remote = is_data
+            # Issue #13: значение уже entity-decoded (дефект 3 — decode ДО
+            # srcset parsing), поэтому is_local_src(url) классифицирует
+            # декодированную схему корректно (ht&#116;ps:// → https://).
+            is_remote = is_data or not is_local_src(url)
             candidates.append((url, start, i, is_remote))
         else:
             break
@@ -271,21 +381,30 @@ def unescape_src(value):
 
 
 def iter_img_src_candidates(text):
-    """Compat-слой поверх iter_img_tag_attrs: yield
-    (value_start, value_end, value_decoded, tag_name, attr_name, is_remote)
-    для src/srcset атрибутов img/source. value_decoded — HTML entity
-    decoded форма ( Issue #12: scheme classification выполняется на
-    decoded URL, raw offsets сохранены для позиционной замены).
-    is_remote: data:/явная схема/protocol-relative/media/static."""
+    """Yield (value_start, value_end, value_decoded, tag_name, attr_name,
+    is_remote) для src/srcset атрибутов img/source.
+
+    Issue #13, дефект 3: entity decode выполняется ДО srcset parsing —
+    сначала декодируется весь attr value, затем применяется srcset
+    tokenizer к decoded значению (как в браузерном HTML tokenizer).
+    Raw offsets восстанавливаются через offset mapping для позиционной
+    замены. decoded value используется для scheme classification и
+    filesystem lookup."""
     for attr_name, value_raw, v_start, v_end, tag_name in iter_img_tag_attrs(text):
+        decoded_value, offsets = _decode_entities_with_offsets(value_raw)
+
         if attr_name == "src":
-            decoded = unescape(value_raw)
-            yield v_start, v_end, decoded, tag_name, attr_name, not is_local_src(decoded)
+            is_remote = not is_local_src(decoded_value)
+            yield v_start, v_end, decoded_value, tag_name, attr_name, is_remote
         else:  # srcset
-            for url, c_start, c_end, is_data in parse_srcset(value_raw):
-                decoded_url = unescape(url)
-                is_remote = is_data or not is_local_src(decoded_url)
-                yield v_start + c_start, v_start + c_end, decoded_url, tag_name, attr_name, is_remote
+            candidates = parse_srcset(decoded_value)
+            for url, d_start, d_end, is_remote in candidates:
+                # Map decoded span back to raw offsets. offsets
+                # отсчитываются от value_raw, поэтому + v_start даёт
+                # абсолютные позиции в полном тексте (как для src).
+                raw_start = (offsets[d_start] + v_start) if d_start < len(offsets) else v_end
+                raw_end = (offsets[d_end] + v_start) if d_end < len(offsets) else v_end
+                yield raw_start, raw_end, url, tag_name, attr_name, is_remote
 
 
 def html_tag_spans(text):
@@ -303,7 +422,12 @@ def html_tag_spans(text):
             s, e = next((s, e) for s, e in skipped if s <= i < e)
             i = e
             continue
-        if lower[i] != "<" or lower.startswith("</", i) or lower.startswith("<!--", i):
+        if lower.startswith("</", i):
+            # Issue #13, дефект 1: end tag token потребляется ЦЕЛИКОМ
+            end = _skip_end_tag(text, i)
+            i = end if end is not None else i + 1
+            continue
+        if lower[i] != "<" or lower.startswith("<!--", i):
             i += 1
             continue
         parsed = _parse_start_tag(text, i)
