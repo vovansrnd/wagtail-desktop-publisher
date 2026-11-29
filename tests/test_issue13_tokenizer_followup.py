@@ -386,3 +386,52 @@ class SrcsetAfterEntityDecodeTests(TestCase):
         body_html = self.created[0]["body"]
         self.assertIn("data:text/plain,one,two 1x", body_html)
         self.assertIn("https://site/media/local.png 2x", body_html)
+
+    def test_url_with_internal_comma_single_candidate(self):
+        """Acceptance Issue #13: запятая ВНУТРИ URL не разбивает кандидата
+        — `images/a,b.png 1x` это ОДИН локальный кандидат (фиктивные
+        `images/a` / `b.png` не порождаются); файл a,b.png загружается."""
+        with open(os.path.join(self.dir, "images/a,b.png"), "wb") as fh:
+            fh.write(_png_bytes((93, 93, 93)))
+        article = self._md(
+            '<img srcset="images/a,b.png 1x, https://cdn.example/x.png 2x">')
+        self.assertEqual(self._dests(article), ["images/a,b.png"])
+        result = self.engine.sync(self.md_path, parent_id=1)
+        self.assertTrue(result.ok)
+        self.assertEqual(self.uploaded, ["images/a,b.png"])
+
+    def test_trailing_comma_url_without_descriptor(self):
+        """Trailing запятая URL снимается (кандидат без descriptor'ов):
+        `images/local.png, images/second.png` — ДВА локальных кандидата,
+        оба загружены; спан первого исключает запятую — разделитель
+        сохранён в payload."""
+        with open(os.path.join(self.dir, "images/second.png"), "wb") as fh:
+            fh.write(_png_bytes((94, 94, 94)))
+        article = self._md('<img srcset="images/local.png, images/second.png">')
+        self.assertEqual(self._dests(article),
+                         ["images/local.png", "images/second.png"])
+        result = self.engine.sync(self.md_path, parent_id=1)
+        self.assertTrue(result.ok)
+        self.assertEqual(self.uploaded,
+                         ["images/local.png", "images/second.png"])
+        body_html = self.created[0]["body"]
+        self.assertIn("https://site/media/local.png,", body_html)
+
+    def test_invalid_descriptor_candidate_dropped(self):
+        """Descriptor parser: недопустимый descriptor ('junk') — кандидат
+        отбрасывается (браузер не загружает URL); scanner и arbiter
+        согласованы (одна функция разбора), sync проходит без загрузки."""
+        article = self._md('<img srcset="images/local.png 1x junk">')
+        self.assertEqual(self._dests(article), [])
+        result = self.engine.sync(self.md_path, parent_id=1)
+        self.assertTrue(result.ok)
+        self.api.upload_image.assert_not_called()
+
+    def test_float_descriptor_candidate_kept(self):
+        """Валидный floating-point descriptor (1.5x) — кандидат
+        обрабатывается как прежде."""
+        article = self._md('<img srcset="images/local.png 1.5x">')
+        self.assertEqual(self._dests(article), ["images/local.png"])
+        result = self.engine.sync(self.md_path, parent_id=1)
+        self.assertTrue(result.ok)
+        self.assertEqual(self.uploaded, ["images/local.png"])

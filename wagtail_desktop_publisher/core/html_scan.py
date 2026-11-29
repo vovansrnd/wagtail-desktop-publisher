@@ -332,44 +332,133 @@ def iter_img_tag_attrs(text):
         i = parsed["end"]
 
 
+_SRCSET_WS = " \t\n\r\f"  # ASCII whitespace по HTML-алгоритму
+_SRCSET_INT_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+_SRCSET_FLOAT_RE = re.compile(
+    r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+
+
+def _srcset_descriptors_valid(descriptors):
+    """Descriptor parser по HTML-алгоритму srcset: 'w' — valid
+    non-negative integer (0 — error; width/density уже заданы — error);
+    'x' — valid floating-point (< 0 — error; width/density/future-h уже
+    заданы — error); 'h' — parse error, но записывается как
+    future-compat-h (0 — error; density уже задана — error); всё прочее —
+    error. future-compat-h без width — error. Возвращает True, если
+    список descriptor'ов валиден (кандидат добавляется), иначе False
+    (кандидат отбрасывается, как в браузере)."""
+    width = density = future_h = False
+    for d in descriptors:
+        if d.endswith("w") and _SRCSET_INT_RE.match(d[:-1]):
+            if width or density:
+                return False
+            if d[:-1] == "0":
+                return False
+            width = True
+        elif d.endswith("x") and _SRCSET_FLOAT_RE.match(d[:-1]):
+            if width or density or future_h:
+                return False
+            if float(d[:-1]) < 0:
+                return False
+            density = True
+        elif d.endswith("h") and _SRCSET_INT_RE.match(d[:-1]):
+            if density:
+                return False
+            if d[:-1] == "0":
+                return False
+            future_h = True
+        else:
+            return False
+    if future_h and not width:
+        return False
+    return True
+
+
 def parse_srcset(value):
-    """srcset tokenizer по HTML-алгоритму: URL кандидата заканчивается на
-    whitespace; для кандидатов, начинающихся с `data:`, запятые ВНУТРИ
-    URL принадлежат URI (URL заканчивается на whitespace). Возвращает
-    [(url, start, end, is_remote)] — span'ы в переданном значении
-    (после Issue #13, дефект 3 — entity-decoded);
-    is_remote: data: URI (включая multi-comma), явная схема,
-    protocol-relative, /media/, /static/."""
+    """srcset tokenizer по HTML-алгоритму WHATWG (Issue #13, дефект 3 —
+    значение уже entity-decoded): URL кандидата — последовательность
+    символов, не являющихся ASCII whitespace; запятые ВНУТРИ URL
+    принадлежат URL (images/a,b.png — ОДИН кандидат); запятые в начале
+    кандидата пропускаются splitting loop'ом (parse error, но
+    обрабатывается), trailing запятые URL снимаются (кандидат без
+    descriptor'ов; спан исключает снятые запятые). Descriptor tokenizer:
+    whitespace → push, запятая → advance + push + jump, '(' … ')' →
+    parens, прочее после whitespace → rewind на 1 символ. Descriptor
+    parser валидирует w/x/h — кандидат с недопустимым descriptor'ом
+    отбрасывается (как в браузере). Возвращает [(url, start, end,
+    is_remote)] — спаны в переданном (decoded) значении; is_remote:
+    явная схема, protocol-relative, /media/, /static/ (data: покрыт
+    _SCHEME_RE)."""
     candidates = []
     i = 0
     n = len(value)
     while i < n:
-        while i < n and (value[i].isspace() or value[i] == ","):
+        # splitting loop: skip [ASCII whitespace, comma]+
+        while i < n and (value[i] in _SRCSET_WS or value[i] == ","):
             i += 1
         if i >= n:
             break
+        # URL: collect до ASCII whitespace (запятые внутри — часть URL)
         start = i
-        is_data = value.startswith("data:", i)
-        if is_data:
-            # data: URI — запятые внутри URL; URL заканчивается на whitespace
-            while i < n and not value[i].isspace():
-                i += 1
-        else:
-            while i < n and not value[i].isspace() and value[i] != ",":
-                i += 1
-        url = value[start:i]
-        if url:
-            # Issue #13: значение уже entity-decoded (дефект 3 — decode ДО
-            # srcset parsing), поэтому is_local_src(url) классифицирует
-            # декодированную схему корректно (ht&#116;ps:// → https://).
-            is_remote = is_data or not is_local_src(url)
-            candidates.append((url, start, i, is_remote))
-        else:
-            break
-        # пропустить descriptor (width/pixel density) до запятой:
-        # descriptors отделяются whitespace, сами содержат только не-запятые
-        while i < n and value[i] != ",":
+        while i < n and value[i] not in _SRCSET_WS:
             i += 1
+        url = value[start:i]
+        url_stripped = url.rstrip(",")
+        if not url_stripped:
+            break
+        valid = True
+        if url == url_stripped:
+            # descriptor tokenizer: whitespace → push; запятая → advance +
+            # push + jump; '(' → parens; прочее после whitespace → rewind
+            descriptors = []
+            while i < n and value[i] in _SRCSET_WS:
+                i += 1
+            current = []
+            state = "in"
+            while i < n:
+                c = value[i]
+                if state == "in":
+                    if c in _SRCSET_WS:
+                        if current:
+                            descriptors.append("".join(current))
+                            current = []
+                        state = "after"
+                        i += 1
+                    elif c == ",":
+                        i += 1
+                        if current:
+                            descriptors.append("".join(current))
+                            current = []
+                        break  # jump to descriptor parser
+                    elif c == "(":
+                        current.append(c)
+                        state = "parens"
+                        i += 1
+                    else:
+                        current.append(c)
+                        i += 1
+                elif state == "parens":
+                    if c == ")":
+                        state = "in"
+                    current.append(c)
+                    i += 1
+                else:  # after: whitespace остаётся; прочее — rewind → in
+                    if c in _SRCSET_WS:
+                        i += 1
+                    else:
+                        state = "in"  # не advance — символ переразбирается
+            if current:
+                descriptors.append("".join(current))
+            valid = _srcset_descriptors_valid(descriptors)
+        # trailing запятая: снимается, кандидат без descriptor'ов (спан
+        # исключает снятые запятые — позиционная замена сохраняет
+        # разделитель и соседних кандидатов)
+        if valid:
+            # Issue #13: значение entity-decoded, is_local_src
+            # классифицирует декодированную схему корректно
+            candidates.append((
+                url_stripped, start, start + len(url_stripped),
+                not is_local_src(url_stripped)))
     return candidates
 
 
