@@ -1,0 +1,74 @@
+### Пометка агента — команды (не часть stdout):
+### Сборка: python -m build --outdir /tmp/wdp_build9 . (HEAD 3189e32b3f09528ad5e04aa0565c8839a4211e68)
+### Установка: pip install --no-cache-dir --force-reinstall --no-deps <wheel> (+ пины Django==6.0.9 Wagtail==8.1.0)
+### Запуск: PYTHONUNBUFFERED=1 <clean-wdp-venv>/bin/python tests/runtests.py (sqlite :memory:, tmp MEDIA_ROOT)
+### Инвентарь ОБОИХ артефактов: wheel — 0 pycache/pyc, wagtail_api.py + 24 locale-файла; sdist — 0 pycache/pyc, wagtail_api.py присутствует
+=== FINAL WHEEL SUITE (Issue #11): HEAD 3189e32b3f09528ad5e04aa0565c8839a4211e68 / wheel SHA256 fe0a8c82c76c0917e003268d5a474ebca4e2d33a3d0520eea08314e46b0a1561 / sdist SHA256 5f0e28253fa339d3c0722c90ee368e8aba4f4bfd720d8bf99f905d0222413c4f / Python Python 3.14.4 / Django 6.0.9 / Wagtail (8, 1, 0, 'final', 1) / SQLite (:memory:, tmp MEDIA_ROOT) ===
+=== Артефакт-инвентарь ОБОИХ: wheel — 0 pycache/pyc, wagtail_api.py + 24 locale-файла; sdist — 0 pycache/pyc, wagtail_api.py присутствует ===
+=== Issue #11: последовательная HTML-токенизация, entity decode, srcset tokenizer, scheme filter ===
+проверяемый пакет (wheel): /opt/MyApps/wagtail/d67-release-audit/clean-wdp-venv/lib/python3.14/site-packages/wagtail_desktop_publisher/__init__.py
+Found 142 test(s).
+Creating test database for alias 'default'...
+System check identified no issues (0 silenced).
+  ⬆️ загружено: same.png → id 300 (2026/dup)
+....= без изменений, синхронизация не требуется (id 555)
+..  ⬆️ загружено: images/logo.png → id 201 (2026/ref)
+.  ⬆️ загружено: images/logo.png → id 201 (2026/ref)
+...  ⬆️ загружено: images/logo.png → id 201 (2026/ref)
+......  ⬆️ загружено: real.png → id 904 (2026/t)
+.  ⬆️ загружено: real.png → id 904 (2026/t)
+.  ⬆️ загружено: real.png → id 904 (2026/t)
+.  ⬆️ загружено: local.png → id 900 (2026/t)
+.  ⬆️ загружено: local.png → id 900 (2026/t)
+..  ⬆️ загружено: local.png → id 900 (2026/t)
+.  ⬆️ загружено: local.png → id 900 (2026/t)
+.  ⬆️ загружено: images/real.png → id 906 (2026/t)
+.  ⬆️ загружено: images/real.png → id 906 (2026/t)
+.  ⬆️ загружено: images/real.png → id 906 (2026/t)
+....  ⬆️ загружено: images/a.png → id 902 (2026/t)
+.  ⬆️ загружено: local.png → id 902 (2026/t)
+.  ⬆️ загружено: images/a&b.png → id 914 (2026/t)
+.  ⬆️ загружено: images/a&b.png → id 914 (2026/t)
+.....  ⬆️ загружено: images/real.png → id 910 (2026/t)
+..  ⬆️ загружено: images/real.png → id 916 (2026/t)
+.  ⬆️ загружено: images/real.png → id 912 (2026/t)
+.  ⬆️ загружено: images/real.png → id 912 (2026/t)
+.  ⬆️ загружено: images/real.png → id 912 (2026/t)
+.  ⬆️ загружено: images/real.png → id 912 (2026/t)
+.  ⬆️ загружено: images/real.png → id 912 (2026/t)
+.  ⬆️ загружено: images/real.png → id 912 (2026/t)
+...  ⬆️ загружено: photo.png → id 500 (2026/t)
+.  ⬆️ загружено: real.png → id 600 (2026/t)
+.  ⬆️ загружено: real.png → id 600 (2026/t)
+..  ⬆️ загружено: photo.png → id 400 (2026/sample)
+= без изменений, синхронизация не требуется (id 601)
+.  ⬆️ загружено: photo.png → id 400 (2026/sample)
+..  ⬆️ загружено: images/photo(1).png → id 702 (2026/t)
+.....  ⬆️ загружено: images/logo.png → id 707 (2026/t)
+.  ⬆️ загружено: real.png → id 705 (2026/t)
+.  ⬆️ загружено: local.png → id 705 (2026/t)
+...  ⬆️ загружено: images/logo.png → id 700 (2026/t)
+..  ⬆️ загружено: images/logo.png → id 700 (2026/t)
+...  ⬆️ загружено: images/photo(1).png → id 806 (2026/t)
+..  ⬆️ загружено: images/photo(a(b(c))).png → id 806 (2026/t)
+.  ⬆️ загружено: images/photo(a(b)).png → id 806 (2026/t)
+.  ⬆️ загружено: images/real.png → id 804 (2026/t)
+.  ⬆️ загружено: images/real.png → id 804 (2026/t)
+.  ⬆️ загружено: images/real.png → id 804 (2026/t)
+.  ⬆️ загружено: local.png → id 800 (2026/t)
+.  ⬆️ загружено: local.png → id 801 (2026/t)
+  ⬆️ загружено: second.png → id 802 (2026/t)
+.  ⬆️ загружено: local.png → id 800 (2026/t)
+.  ⬆️ загружено: local.png → id 800 (2026/t)
+.  ⬆️ загружено: local.png → id 802 (2026/t)
+...  ⬆️ загружено: local.png → id 802 (2026/t)
+.  ⬆️ загружено: local.png → id 802 (2026/t)
+.......................................................  ⬆️ загружено: one/img.png → id 101 (2026/t)
+  ⬆️ загружено: two/img.png → id 102 (2026/t)
+.
+----------------------------------------------------------------------
+Ran 142 tests in 3.752s
+
+OK
+Destroying test database for alias 'default'...
+=== EXIT=0 ===
